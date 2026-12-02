@@ -1,0 +1,55 @@
+name: KBW check
+on:
+  schedule:
+    # UTC. Heure locale = UTC+1 (Cameroun). Departs toutes les 35 min, de 8:00 a 17:20.
+    # Le script cherche 30 min, donc le runner est eteint environ 5 min avant le depart suivant.
+    # Dernier passage : 17:20-17:50. Rien entre 18:00 et 8:00.
+    - cron: "0,35 7 * * *"
+    - cron: "10,45 8 * * *"
+    - cron: "20,55 9 * * *"
+    - cron: "30 10 * * *"
+    - cron: "5,40 11 * * *"
+    - cron: "15,50 12 * * *"
+    - cron: "25 13 * * *"
+    - cron: "0,35 14 * * *"
+    - cron: "10,45 15 * * *"
+    - cron: "20 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kbw-bot-unique
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: pip install playwright requests
+      - name: Scan and book if free
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          KBW_ANREDE: ${{ secrets.KBW_ANREDE }}
+          KBW_VORNAME: ${{ secrets.KBW_VORNAME }}
+          KBW_NACHNAME: ${{ secrets.KBW_NACHNAME }}
+          KBW_EMAIL: ${{ secrets.KBW_EMAIL }}
+          KBW_TELEFON: ${{ secrets.KBW_TELEFON }}
+          KBW_GEBURTSDATUM: ${{ secrets.KBW_GEBURTSDATUM }}
+          KBW_GEBURTSORT: ${{ secrets.KBW_GEBURTSORT }}
+          KBW_STRASSE: ${{ secrets.KBW_STRASSE }}
+          KBW_PLZ: ${{ secrets.KBW_PLZ }}
+          KBW_ORT: ${{ secrets.KBW_ORT }}
+          KBW_LAND: ${{ secrets.KBW_LAND }}
+          KBW_MUTTERSPRACHE: ${{ secrets.KBW_MUTTERSPRACHE }}
+          KBW_PASS_B64_1: ${{ secrets.KBW_PASS_B64_1 }}
+          KBW_PASS_B64_2: ${{ secrets.KBW_PASS_B64_2 }}
+          KBW_PASS_B64: ${{ secrets.KBW_PASS_B64 }}
+        run: python -u check.py
