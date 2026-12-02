@@ -12,6 +12,7 @@ FULL = re.compile(r"fully booked|ausgebucht|déjà complet|keine freien|no place
 PAY = re.compile(r"obligation de paiement|Kostenpflichtig buchen|Book with costs|Zahlungspflichtig", re.I)
 ERROR = re.compile(r"erreur|error|fehler|invalid|invalide|est requis", re.I)
 STEP = re.compile(r"Suivant|Weiter|Next|Passer à la caisse|Zur Kasse|Checkout", re.I)
+CHECKOUT = re.compile(r"Passer à la caisse|Zur Kasse|Checkout", re.I)
 CONSENTS = (
     re.compile(r"verbindlich abschicken", re.I),
     re.compile(r"nächste Buchung speichern|Save data for next booking|prochaine réservation|prochaine reservation", re.I),
@@ -68,8 +69,14 @@ def fetch_slots():
     return list(found.values()), pages
 
 
-def choisir(slots, today):
-    mine = [s for s in slots if s["course"] in TARGETS and s["places"] > 0 and s["when"].date() >= today]
+def choisir(slots, today, skip=()):
+    mine = [
+        s for s in slots
+        if s["course"] in TARGETS
+        and s["places"] > 0
+        and s["when"].date() >= today
+        and s.get("id") not in skip
+    ]
     if not mine:
         return None
     return min(mine, key=lambda s: s["when"])
@@ -86,6 +93,12 @@ def _self_check():
         {"course": "douala_deutsch_b1", "places": 4, "when": datetime(2026, 11, 21), "label": "other"},
     ]
     assert choisir(slots, today)["label"] == "douala"
+    first = {"id": 1, "course": "yaounde_deutsch_b2", "places": 1, "when": datetime(2026, 11, 22), "label": "first"}
+    nxt = {"id": 2, "course": "yaounde_deutsch_b2", "places": 1, "when": datetime(2026, 11, 23), "label": "next"}
+    assert choisir([first, nxt], today)["label"] == "first"
+    assert choisir([first, nxt], today, skip={1})["label"] == "next"
+    assert CHECKOUT.search("Passer à la caisse")
+    assert not CHECKOUT.search("Suivant »")
     only_december = [s for s in slots if s["label"].startswith("dec")]
     assert choisir(only_december, today)["label"] == "dec-early"
     assert choisir([s for s in slots if s["course"] not in TARGETS or s["places"] < 0], today) is None
@@ -323,58 +336,83 @@ def _dans_horaire(moment_utc):
     return 8 <= heure < 18
 
 
-def _pay_until_confirmed(page, slot):
-    # ponytail: 50 clicks is the ceiling (~2 min 30). The next run retries if the slot is still free.
-    for n in range(1, 51):
-        body = page.locator("body").inner_text()
-        if _confirmed(body):
-            return _done(slot)
-        pay = page.locator("button").filter(has_text=PAY)
-        if FULL.search(body) and pay.count() == 0:
-            print("  creneau complet")
-            return False
-        if _has_error(body) or pay.count() > 0:
-            _check_boxes(page)
-            _click_named(page, PAY)
-            print(f"  Réserver #{n}")
-            if n == 1:
-                notify(f"Paiement en cours\n{slot['label']}")
-        page.wait_for_timeout(3000)
-    print("  paiement non confirme")
-    return False
-
-
 def _has_error(text):
     return bool(ERROR.search(text))
 
 
-def auto_book(page, slot):
-    for tentative in range(1, 9):
-        print(f"\nAUTO-BOOK #{tentative} : {slot['label']}")
-        notify(f"Tentative #{tentative}\n{slot['label']}")
+def _open(page, slot):
+    page.goto(slot["url"], wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(2500)
+
+
+def _next_slot(skip):
+    slots, _pages = fetch_slots()
+    return choisir(slots, date.today(), skip)
+
+
+def _switch(page, skip):
+    while True:
         try:
-            page.goto(slot["url"], wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(2500)
+            slot = _next_slot(skip)
+        except Exception as exc:
+            print(f"  API: {exc}")
+            time.sleep(5)
+            continue
+        if slot is None:
+            print("  aucune date libre")
+            skip.clear()
+            time.sleep(5)
+            continue
+        print(f"CIBLE : {slot['label']}")
+        notify(f"PLACE TROUVEE\n{slot['label']}")
+        try:
+            _open(page, slot)
+            return slot
         except Exception as exc:
             print(f"  goto: {exc}")
             time.sleep(3)
-            continue
-        for _ in range(8):
+
+
+def _reserve(page, slot):
+    # ponytail: no click cap. GitHub kills the job at 6 h; the next scheduled run starts again.
+    skip = set()
+    while True:
+        try:
             body = page.locator("body").inner_text()
-            if _confirmed(body):
-                return _done(slot)
-            if FULL.search(body):
-                print("  creneau complet")
-                return False
-            if page.locator("button").filter(has_text=PAY).count() > 0:
-                return _pay_until_confirmed(page, slot)
+        except Exception as exc:
+            print(f"  page: {exc}")
+            time.sleep(3)
+            try:
+                _open(page, slot)
+            except Exception as exc2:
+                print(f"  goto: {exc2}")
+            continue
+        if _confirmed(body):
+            return _done(slot)
+        pay = page.locator("button").filter(has_text=PAY)
+        if FULL.search(body) and pay.count() == 0:
+            print(f"  complet : {slot['label']}")
+            notify(f"COMPLET\n{slot['label']}\nDate suivante")
+            skip.add(slot["id"])
+            slot = _switch(page, skip)
+            continue
+        if _has_error(body):
             remplir_formulaire(page)
             _check_boxes(page)
-            if not _click_named(page, STEP):
-                break
-            page.wait_for_timeout(4000)
-        time.sleep(3)
-    return False
+            if _click_named(page, CHECKOUT) or _click_named(page, PAY):
+                print(f"  erreur, Passer a la caisse : {slot['label']}")
+            page.wait_for_timeout(3000)
+            continue
+        if pay.count() > 0:
+            _check_boxes(page)
+            _click_named(page, PAY)
+            page.wait_for_timeout(3000)
+            continue
+        remplir_formulaire(page)
+        _check_boxes(page)
+        if not _click_named(page, STEP):
+            _click_named(page, CHECKOUT)
+        page.wait_for_timeout(3000)
 
 
 def _book(slot):
@@ -391,7 +429,11 @@ def _book(slot):
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         page = browser.new_context(locale="fr-FR").new_page()
         try:
-            auto_book(page, slot)
+            try:
+                _open(page, slot)
+            except Exception as exc:
+                print(f"  goto: {exc}")
+            _reserve(page, slot)
         finally:
             browser.close()
 

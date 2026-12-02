@@ -2,8 +2,9 @@ name: KBW check
 on:
   schedule:
     # UTC. Heure locale = UTC+1 (Cameroun). Departs toutes les 2 h, de 8:00 a 16:00.
-    # Chaque passage cherche pendant ces 2 h. Celui de 16:00 s'arrete a 18:00.
-    # Rien entre 18:00 et 8:00.
+    # Chaque passage cherche pendant ces 2 h. Des qu'une place est trouvee, la reservation
+    # continue jusqu'a reussite, au-dela des 2 h. GitHub coupe le job a 6 h.
+    # Sans place trouvee : rien entre 18:00 et 8:00.
     - cron: "0 7,9,11,13,15 * * *"
   workflow_dispatch:
 
@@ -17,7 +18,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
