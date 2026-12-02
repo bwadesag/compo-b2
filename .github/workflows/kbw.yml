@@ -1,27 +1,31 @@
-name: KBW 24h Non-Stop
+name: KBW check
 on:
+  schedule:
+    # UTC. Heure locale = UTC+1 (Cameroun). Departs toutes les 2 h, de 8:00 a 16:00.
+    # Chaque passage cherche pendant ces 2 h. Celui de 16:00 s'arrete a 18:00.
+    # Rien entre 18:00 et 8:00.
+    - cron: "0 7,9,11,13,15 * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 concurrency:
   group: kbw-bot-unique
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
       - name: Install
-        run: pip install playwright requests && playwright install chromium --with-deps
-      - name: Auto-book
+        run: pip install playwright requests
+      - name: Scan and book if free
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           KBW_ANREDE: ${{ secrets.KBW_ANREDE }}
@@ -40,12 +44,3 @@ jobs:
           KBW_PASS_B64_2: ${{ secrets.KBW_PASS_B64_2 }}
           KBW_PASS_B64: ${{ secrets.KBW_PASS_B64 }}
         run: python -u check.py
-
-      - name: Auto-restart sauf si succes
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ -f SUCCESS.txt ]; then echo "Inscription reussie, stop"; exit 0; fi
-          sleep 60
-          curl -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/${{ github.repository }}/actions/workflows/kbw.yml/dispatches -d '{"ref":"main"}' || true

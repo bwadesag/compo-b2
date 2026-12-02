@@ -1,5 +1,5 @@
 import os, re, time, requests, base64
-from datetime import datetime, date
+from datetime import datetime, date, timedelta, timezone
 
 API = "https://kbw-personal-services.butlerapp2.de/api/book?exclude=trainer,appointments,extra_prices,forms&perPage=50&page={page}"
 TARGETS = ("yaounde_deutsch_b2", "douala_deutsch_b2")
@@ -8,7 +8,6 @@ MAX_PAGES = 40
 BOT_TOKEN = os.getenv("TG_TOKEN", "")
 CHAT_IDS = ["8806922221", "-5434725968"]
 
-notifie_libre_aujourdhui = {}
 FULL = re.compile(r"fully booked|ausgebucht|déjà complet|keine freien|no places left|déjà complets", re.I)
 PAY = re.compile(r"obligation de paiement|Kostenpflichtig buchen|Book with costs|Zahlungspflichtig", re.I)
 ERROR = re.compile(r"erreur|error|fehler|invalid|invalide|est requis", re.I)
@@ -104,6 +103,10 @@ def _self_check():
     assert CONSENTS[1].search("Save data for next booking.")
     assert _as_form_date("1990-04-21") == "21.04.1990"
     assert _as_form_date("21.04.1990") == "21.04.1990"
+    assert _dans_horaire(datetime(2026, 11, 25, 7, 0, tzinfo=timezone.utc))
+    assert not _dans_horaire(datetime(2026, 11, 25, 6, 59, tzinfo=timezone.utc))
+    assert _dans_horaire(datetime(2026, 11, 25, 16, 59, tzinfo=timezone.utc))
+    assert not _dans_horaire(datetime(2026, 11, 25, 17, 0, tzinfo=timezone.utc))
     print("self-check ok")
 
 
@@ -310,10 +313,19 @@ def _done(slot):
     return True
 
 
+def _heure_locale(moment_utc):
+    return moment_utc + timedelta(hours=1)
+
+
+def _dans_horaire(moment_utc):
+    # 8:00 inclus, 18:00 exclus, heure du Cameroun (UTC+1, sans changement d'heure).
+    heure = _heure_locale(moment_utc).hour
+    return 8 <= heure < 18
+
+
 def _pay_until_confirmed(page, slot):
-    # ponytail: no attempt cap. The Actions job (~6h) is the ceiling; the workflow restarts after that.
-    n = 0
-    while True:
+    # ponytail: 50 clicks is the ceiling (~2 min 30). The next run retries if the slot is still free.
+    for n in range(1, 51):
         body = page.locator("body").inner_text()
         if _confirmed(body):
             return _done(slot)
@@ -324,11 +336,12 @@ def _pay_until_confirmed(page, slot):
         if _has_error(body) or pay.count() > 0:
             _check_boxes(page)
             _click_named(page, PAY)
-            n += 1
             print(f"  Réserver #{n}")
             if n == 1:
                 notify(f"Paiement en cours\n{slot['label']}")
         page.wait_for_timeout(3000)
+    print("  paiement non confirme")
+    return False
 
 
 def _has_error(text):
@@ -364,52 +377,56 @@ def auto_book(page, slot):
     return False
 
 
-def _signaler(slots, today):
-    for slot in slots:
-        if slot["places"] <= 0 or slot["when"].date() < today:
-            continue
-        if notifie_libre_aujourdhui.get(slot["id"]) == today:
-            continue
-        notify(f"LIBRE ({slot['places']} places) {slot['label']}")
-        notifie_libre_aujourdhui[slot["id"]] = today
+def _book(slot):
+    import subprocess
+    import sys
 
-
-def run():
+    cmd = [sys.executable, "-m", "playwright", "install", "chromium"]
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        cmd.append("--with-deps")
+    subprocess.check_call(cmd)
     from playwright.sync_api import sync_playwright
 
-    notify("BOT DEMARRE - Yaounde et Douala B2, date la plus proche")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         page = browser.new_context(locale="fr-FR").new_page()
-        start = time.time()
-        last_alive = start
-        last_report = "pas encore de catalogue"
-        max_dur = 20700 if os.getenv("GITHUB_ACTIONS") == "true" else 999999999
-        while time.time() - start < max_dur:
-            if time.time() - last_alive >= 7200:
-                notify(f"BOT EN VIE - {last_report}")
-                last_alive = time.time()
-            print("\nPHASE 1 : PAGES")
-            try:
-                slots, pages = fetch_slots()
-            except Exception as exc:
-                print(f"  API: {exc}")
-                time.sleep(5)
-                continue
-            today = date.today()
-            cible = choisir(slots, today)
-            free = [s for s in slots if s["places"] > 0 and s["when"].date() >= today]
-            yao = len([s for s in free if s["course"] == "yaounde_deutsch_b2"])
-            dou = len([s for s in free if s["course"] == "douala_deutsch_b2"])
-            last_report = f"{pages} pages, {len(slots)} creneaux, {yao} Yaounde B2 libres, {dou} Douala B2 libres"
-            print(f"  -> {last_report}, {len(free)} libres au total")
-            _signaler(free, today)
-            if not cible:
-                time.sleep(5)
-                continue
-            print(f"CIBLE : {cible['label']}")
-            if auto_book(page, cible):
-                break
+        try:
+            auto_book(page, slot)
+        finally:
+            browser.close()
+
+
+def run():
+    # ponytail: 2 h is the search ceiling, same length as the gap between workflow starts.
+    if os.getenv("GITHUB_ACTIONS") == "true" and not _dans_horaire(datetime.now(timezone.utc)):
+        print("hors plage 8h-18h, arret")
+        return
+    print("SCAN 2 h - Yaounde et Douala B2, date la plus proche")
+    deadline = time.time() + 2 * 60 * 60
+    while time.time() < deadline:
+        if os.getenv("GITHUB_ACTIONS") == "true" and not _dans_horaire(datetime.now(timezone.utc)):
+            print("18h, arret")
+            return
+        try:
+            slots, pages = fetch_slots()
+        except Exception as exc:
+            print(f"  API: {exc}")
+            time.sleep(5)
+            continue
+        today = date.today()
+        cible = choisir(slots, today)
+        free = [s for s in slots if s["places"] > 0 and s["when"].date() >= today]
+        yao = len([s for s in free if s["course"] == "yaounde_deutsch_b2"])
+        dou = len([s for s in free if s["course"] == "douala_deutsch_b2"])
+        print(f"  -> {pages} pages, {len(slots)} creneaux, {yao} Yaounde B2 libres, {dou} Douala B2 libres, {len(free)} libres au total")
+        if not cible:
+            time.sleep(5)
+            continue
+        print(f"CIBLE : {cible['label']}")
+        notify(f"PLACE TROUVEE\n{cible['label']}")
+        _book(cible)
+        return
+    print("2 h ecoulees, arret")
 
 
 if __name__ == "__main__":
